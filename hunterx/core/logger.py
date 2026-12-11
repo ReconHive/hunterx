@@ -16,6 +16,7 @@ class Logger:
 
     def __init__(self) -> None:
         self.console = console
+        self.verbose = False
 
     def _write(self, mark: str, message: str) -> None:
         self.console.print(
@@ -32,10 +33,14 @@ class Logger:
         self._write("[warning]▲[/warning]", message)
 
     def error(self, message: str) -> None:
+        # Errors are shown even with --silent
+        quiet, self.console.quiet = self.console.quiet, False
         self._write("[error]✖[/error]", message)
+        self.console.quiet = quiet
 
     def debug(self, message: str) -> None:
-        self._write("[plugin]·[/plugin]", message)
+        if self.verbose:
+            self._write("[plugin]·[/plugin]", message)
 
     def line(self) -> None:
         self.console.print(

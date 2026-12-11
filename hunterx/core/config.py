@@ -34,6 +34,24 @@ class ScannerConfig:
 
     retries: int = 2
 
+    # Skip modules that already have saved results.
+    resume: bool = False
+
+
+@dataclass(slots=True)
+class ScopeConfig:
+
+    include: list[str] = field(
+        default_factory=list,
+    )
+
+    exclude: list[str] = field(
+        default_factory=list,
+    )
+
+    # Set per target; used to know which hosts are "ours".
+    target: str = ""
+
 
 @dataclass(slots=True)
 class HTTPConfig:
@@ -177,6 +195,10 @@ class Config:
 
     scanner: ScannerConfig = field(
         default_factory=ScannerConfig
+    )
+
+    scope: ScopeConfig = field(
+        default_factory=ScopeConfig
     )
 
     http: HTTPConfig = field(

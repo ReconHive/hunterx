@@ -1,7 +1,30 @@
 from __future__ import annotations
 
+from urllib.parse import urljoin
+from urllib.parse import urlsplit
+
+import httpx
+
 from hunterx.core.context import ScanContext
-from hunterx.modules.javascript.common import MAX_JS_SIZE
+
+
+def in_scope(context: ScanContext, url: str) -> bool:
+    """
+    Only the target and its subdomains. Custom headers (cookies,
+    tokens) must never be sent to third-party hosts.
+    """
+
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+
+    base = context.target.lower().removeprefix("www.")
+
+    return parts.scheme in ("http", "https") and (
+        host == base or host.endswith("." + base)
+    )
 
 
 class JavaScriptDownloader:
@@ -10,34 +33,53 @@ class JavaScriptDownloader:
         self,
         context: ScanContext,
         url: str,
-    ) -> str | None:
+        max_size: int,
+    ) -> tuple[str, str] | None:
+        """
+        Returns (text, content_type). Redirects are followed by hand so
+        every hop is scope-checked.
+        """
 
-        response = context.http.get(
-            url,
-        )
+        retries = 1
 
-        if response is None:
-            return None
+        for _ in range(6):
 
-        if response.status_code != 200:
-            return None
+            if not in_scope(context, url):
+                return None
 
-        content_type = response.headers.get(
-            "Content-Type",
-            "",
-        ).lower()
+            try:
 
-        if "javascript" not in content_type and not url.endswith(
-            (
-                ".js",
-                ".mjs",
-            )
-        ):
-            return None
+                with context.http.client.stream(
+                    "GET", url, follow_redirects=False
+                ) as response:
 
-        text = response.text
+                    if response.is_redirect:
+                        url = urljoin(url, response.headers.get("Location", ""))
+                        continue
 
-        if len(text) > MAX_JS_SIZE:
-            return None
+                    if response.status_code != 200:
+                        return None
 
-        return text
+                    body = bytearray()
+
+                    for chunk in response.iter_bytes():
+
+                        body += chunk
+
+                        if len(body) > max_size:
+                            context.logger.debug(f"Skipped (too large): {url}")
+                            return None
+
+                    return (
+                        body.decode("utf-8", errors="replace"),
+                        response.headers.get("Content-Type", "").lower(),
+                    )
+
+            except (httpx.HTTPError, httpx.InvalidURL):
+
+                if not retries:
+                    return None
+
+                retries -= 1
+
+        return None

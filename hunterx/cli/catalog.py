@@ -30,6 +30,18 @@ SCAN_EXAMPLES: dict[str, list[tuple[str, str]]] = {
         ("Skip slow modules", "hunterx scan example.com -e portscanner,directory"),
         ("Ignore saved results", "hunterx scan example.com --fresh"),
     ],
+    "Scope": [
+        ("Apex and subdomains", 'hunterx scan example.com --scope "example.com,*.example.com"'),
+        ("Exclude assets", 'hunterx scan example.com --out-of-scope "blog.example.com,*.dev.example.com"'),
+    ],
+    "Profiles and batches": [
+        ("Quick look", "hunterx scan example.com --profile fast"),
+        ("Thorough scan", "hunterx scan example.com --profile deep --rate-limit 10"),
+        ("Many targets", "hunterx scan -l targets.txt -o report.json"),
+        ("Continue a scan", "hunterx scan example.com --resume"),
+        ("Show skipped requests", "hunterx scan example.com -p crawler -v"),
+        ("Quiet, for scripts", "hunterx scan -l targets.txt --silent"),
+    ],
     "Recon workflows": [
         ("Subdomains + takeover", "hunterx scan example.com -p subdomain,takeover"),
         ("JS and parameters", "hunterx scan example.com -p crawler,javascript,params"),

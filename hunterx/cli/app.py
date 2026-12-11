@@ -13,12 +13,28 @@ from hunterx.cli.catalog import MODULES, NAMES
 from hunterx.cli.console import console
 from hunterx.cli.help import MainHelp, ScanHelp
 from hunterx.core.application import HunterX
+from hunterx.core.logger import logger
 from hunterx.core.output.manager import OutputManager
+from hunterx.core.scope import Scope
 from hunterx.modules.ports.common import parse_ports
 
 _CONTEXT = {"help_option_names": ["-h", "--help"]}
 
 _FORMATS = {".json": "json", ".md": "md"}
+
+_COMMON_PORTS = [
+    21, 22, 23, 25, 53, 80, 110, 143, 443, 445,
+    993, 995, 1433, 3306, 3389, 5432, 6379, 8080, 8443, 27017,
+]
+
+# Explicit switches override these.
+_PROFILES = {
+    "fast": {"depth": 1, "max_pages": 30, "timeout": 5.0, "retries": 1,
+             "ports": _COMMON_PORTS},
+    "normal": {},
+    "deep": {"depth": 4, "max_pages": 500, "retries": 3,
+             "ports": list(range(1, 5001))},
+}
 
 app = typer.Typer(
     name="hunterx",
@@ -35,7 +51,7 @@ app = typer.Typer(
 def _show_version(value: bool) -> None:
 
     if value:
-        print_banner()
+        console.print(f"HunterX {HunterX.VERSION}")
         raise typer.Exit()
 
 
@@ -79,6 +95,34 @@ def _modules_option(value: str | None) -> list[str]:
             _fail(f"Unknown module '{name}'.{hint}")
 
     return names
+
+
+def _patterns(value: str | None) -> list[str]:
+
+    patterns = [item.lower().rstrip(".") for item in _csv(value)]
+
+    for pattern in patterns:
+
+        name = pattern.removeprefix("*.")
+
+        if not name or not all(c.isalnum() or c in ".-_" for c in name):
+            _fail(f"Invalid scope pattern '{pattern}'. Use example.com or *.example.com")
+
+    return patterns
+
+
+def _read_targets(path: str) -> list[str]:
+
+    file = Path(path)
+
+    if not file.is_file():
+        _fail(f"Target list not found: {path}")
+
+    return [
+        line.strip()
+        for line in file.read_text(encoding="utf-8-sig").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
 
 
 def _clean_target(value: str) -> str:
@@ -178,7 +222,6 @@ def modules() -> None:
 
         table.add_row(name, description, needs or "-", example)
 
-    print_banner()
     console.print(table)
 
 
@@ -187,9 +230,44 @@ def modules() -> None:
     no_args_is_help=True,
 )
 def scan(
-    target: str = typer.Argument(
-        ...,
+    target: str | None = typer.Argument(
+        None,
         help="Domain, IP or URL. Example: example.com",
+    ),
+    target_list: str | None = typer.Option(
+        None, "--list", "-l",
+        help="File with one target per line.",
+        rich_help_panel="Target & Modules",
+    ),
+    scope: str | None = typer.Option(
+        None, "--scope",
+        help='Allowed hosts: "example.com,*.example.com"',
+        rich_help_panel="Scope",
+    ),
+    out_of_scope: str | None = typer.Option(
+        None, "--out-of-scope",
+        help="Hosts never to test. Wins over --scope.",
+        rich_help_panel="Scope",
+    ),
+    profile: str = typer.Option(
+        "normal", "--profile",
+        help="fast | normal | deep (depth, pages, timeout, ports).",
+        rich_help_panel="Target & Modules",
+    ),
+    resume: bool = typer.Option(
+        False, "--resume",
+        help="Skip modules that already have saved results.",
+        rich_help_panel="Target & Modules",
+    ),
+    verbose: bool = typer.Option(
+        False, "--verbose", "-v",
+        help="Show skipped requests and debug lines.",
+        rich_help_panel="Output",
+    ),
+    silent: bool = typer.Option(
+        False, "--silent",
+        help="Only errors and one summary line per target.",
+        rich_help_panel="Output",
     ),
     plugins: str | None = typer.Option(
         None, "--plugins", "-p",
@@ -257,9 +335,9 @@ def scan(
         help="Worker threads. Default: 50.",
         rich_help_panel="Network",
     ),
-    depth: int = typer.Option(
-        2, "--depth", min=0,
-        help="Crawl depth.",
+    depth: int | None = typer.Option(
+        None, "--depth", min=0,
+        help="Crawl depth. Default: 2.",
         rich_help_panel="Module: crawler",
     ),
     max_pages: int | None = typer.Option(
@@ -331,7 +409,45 @@ def scan(
     # Validate everything BEFORE scanning
     #
 
-    target = _clean_target(target)
+    if bool(target) == bool(target_list):
+        _fail("Give either a target or -l targets.txt")
+
+    targets = list(dict.fromkeys(
+        _clean_target(item)
+        for item in (_read_targets(target_list) if target_list else [target])
+    ))
+
+    if not targets:
+        _fail("The target list is empty.")
+
+    include = _patterns(scope)
+    exclude_hosts = _patterns(out_of_scope)
+
+    for item in list(targets):
+
+        if Scope([], exclude_hosts, item).blocks(item):
+            console.print(f"[warning]! {item} is out of scope, skipped.[/warning]")
+            targets.remove(item)
+
+        elif include and not Scope(include, [], item).allows(item):
+            console.print(
+                f"[warning]! {item} does not match --scope: web requests "
+                f"to it will be blocked.[/warning]"
+            )
+
+    if not targets:
+        _fail("No target left in scope.")
+
+    settings = _PROFILES.get(profile.lower())
+
+    if settings is None:
+        _fail("Unknown profile. Use fast, normal or deep.")
+
+    if fresh and resume:
+        _fail("--fresh and --resume cannot be used together.")
+
+    if verbose and silent:
+        _fail("--verbose and --silent cannot be used together.")
 
     selected = _modules_option(plugins)
     skipped = _modules_option(exclude)
@@ -394,7 +510,7 @@ def scan(
 
             console.print(
                 f"\n[warning]This will scan {len(parsed_ports)} ports on "
-                f"{target}. It is slow and may trigger IDS/IPS alerts.[/warning]"
+                f"{', '.join(targets[:3])}. It is slow and may trigger IDS/IPS alerts.[/warning]"
             )
 
             if not typer.confirm("Continue?"):
@@ -404,7 +520,9 @@ def scan(
     # Configure
     #
 
-    if not no_banner:
+    logger.verbose = verbose
+
+    if not no_banner and not silent:
         print_banner()
 
     hunter = HunterX()
@@ -414,6 +532,22 @@ def scan(
     config.http.proxy = proxy
     config.http.verify = not insecure
     config.http.rate_limit = rate_limit
+    config.scope.include = include
+    config.scope.exclude = exclude_hosts
+    config.scanner.resume = resume
+
+    # Explicit switch first, then profile, then the built-in default
+    depth = settings.get("depth") if depth is None else depth
+    max_pages = max_pages or settings.get("max_pages")
+    timeout = timeout or settings.get("timeout")
+    retries = settings.get("retries") if retries is None else retries
+    parsed_ports = parsed_ports or settings.get("ports")
+
+    if depth is not None:
+        config.crawler.depth = depth
+
+    if max_pages is not None:
+        config.crawler.max_pages = max_pages
 
     if timeout is not None:
         config.http.timeout = timeout
@@ -427,11 +561,6 @@ def scan(
 
     if dir_threads is not None:
         config.directory.threads = dir_threads
-
-    config.crawler.depth = depth
-
-    if max_pages is not None:
-        config.crawler.max_pages = max_pages
 
     if extensions:
         config.directory.extensions = [e.lstrip(".") for e in _csv(extensions)]
@@ -455,28 +584,70 @@ def scan(
     # Run
     #
 
+    failed = 0
+    console.quiet = silent
+
     try:
 
-        hunter.run(
-            target=target,
-            plugins=selected or None,
-            custom_headers=custom_headers,
-            method=method,
-            wordlist=wordlist,
-            fresh=fresh,
-        )
+        for item in targets:
+
+            config.scope.target = item
+
+            try:
+
+                hunter.run(
+                    target=item,
+                    plugins=selected or None,
+                    custom_headers=custom_headers,
+                    method=method,
+                    wordlist=wordlist,
+                    fresh=fresh,
+                )
+
+            except Exception as exc:
+
+                failed += 1
+                logger.error(escape(f"{item}: {type(exc).__name__}: {exc}"))
+                continue
+
+            report = None
+
+            if fmt:
+
+                path = Path(output)
+
+                # One report per target when scanning a list
+                if len(targets) > 1:
+                    path = path.with_name(f"{path.stem}_{item}{path.suffix}")
+
+                OutputManager().write(fmt, hunter.result, str(path))
+                report = str(path)
+                console.print(f"\n[success]✓ Report saved to[/success] {escape(report)}")
+
+            if silent:
+
+                result = hunter.result
+
+                print(
+                    f"{item}: subdomains={len(result.subdomains.hosts)} "
+                    f"urls={len(result.crawler.urls)} "
+                    f"js_findings={len(getattr(result.javascript, 'findings', []))}"
+                    + (f" report={report}" if report else "")
+                )
 
     except KeyboardInterrupt:
 
-        console.print("\n[warning]Interrupted.[/warning]")
+        console.quiet = False
+        console.print("\n[warning]Interrupted. Use --resume to continue.[/warning]")
 
         raise typer.Exit(code=130)
 
-    if fmt:
+    finally:
 
-        OutputManager().write(fmt, hunter.result, output)
+        console.quiet = False
 
-        console.print(f"\n[success]✓ Report saved to[/success] {escape(output)}")
+    if failed:
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

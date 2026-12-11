@@ -2,13 +2,37 @@ from __future__ import annotations
 
 import time
 
-from hunterx.cli.tables import key_value
-from hunterx.cli.tables import preview
-from hunterx.cli.tables import secrets as secrets_table
+from rich.table import Table
+from rich.text import Text
 
+from hunterx.cli.console import console
+from hunterx.cli.tables import key_value
 from hunterx.core.context import ScanContext
+from hunterx.modules.javascript import common
 from hunterx.modules.javascript.scanner import JavaScriptScanner
+from hunterx.modules.javascript.scanner import mask
 from hunterx.plugins.base import Plugin
+
+_STYLE = {"CRITICAL": "bold white on red", "HIGH": "error",
+          "MEDIUM": "warning", "LOW": "info", "INFO": "subtitle"}
+
+
+def _list(title: str, rows: list[str], limit: int) -> None:
+
+    if not rows:
+        return
+
+    table = Table(title=title, title_style="header", border_style="border")
+    table.add_column("#", justify="right", style="subtitle")
+    table.add_column(title, overflow="fold")
+
+    for index, row in enumerate(rows[:limit], start=1):
+        table.add_row(str(index), Text(row))
+
+    if len(rows) > limit:
+        table.caption = f"+ {len(rows) - limit} more in javascript.json"
+
+    console.print(table)
 
 
 class JavaScriptPlugin(Plugin):
@@ -19,119 +43,69 @@ class JavaScriptPlugin(Plugin):
 
         self.scanner = JavaScriptScanner()
 
-    def run(
-        self,
-        context: ScanContext,
-    ) -> None:
+    def run(self, context: ScanContext) -> None:
 
-        context.logger.info(
-            "Analyzing JavaScript..."
-        )
+        context.logger.info("Analyzing JavaScript...")
 
         start = time.perf_counter()
-
-        result = self.scanner.scan(
-            context,
-        )
-
-        elapsed = (
-            time.perf_counter()
-            - start
-        )
+        result = self.scanner.scan(context)
+        elapsed = time.perf_counter() - start
 
         context.result.javascript = result
+        self.save_workspace(context, result)
 
-        if not result.files:
-
-            context.logger.warning(
-                "No JavaScript files found to analyze."
-            )
-
+        if not result.files and not result.findings and not result.endpoints:
+            context.logger.warning("No JavaScript found to analyze.")
             return
+
+        counts = ", ".join(
+            f"{sum(f['severity'] == s for f in result.findings)} {s.lower()}"
+            for s in common.SEVERITIES
+        )
 
         key_value(
             "JavaScript Analysis Summary",
             [
-                (
-                    "Target",
-                    context.target,
-                ),
-                (
-                    "JS Files",
-                    str(len(result.files)),
-                ),
-                (
-                    "Endpoints",
-                    str(len(result.endpoints)),
-                ),
-                (
-                    "URLs",
-                    str(len(result.urls)),
-                ),
-                (
-                    "Domains",
-                    str(len(result.domains)),
-                ),
-                (
-                    "Secrets",
-                    str(len(result.secrets)),
-                ),
-                (
-                    "Elapsed",
-                    f"{elapsed:.2f}s",
-                ),
+                ("JS files", len(result.files)),
+                ("Source maps exposed", len(result.source_maps)),
+                ("Endpoints", len(result.endpoints)),
+                ("External URLs", len(result.urls)),
+                ("Findings", counts),
+                ("Elapsed", f"{elapsed:.2f}s"),
             ],
         )
 
-        if result.secrets:
+        if result.findings:
 
-            context.logger.warning(
-                f"{len(result.secrets)} possible secrets found "
-                "- review before disclosure!"
-            )
+            table = Table(title="Findings", title_style="header",
+                          border_style="border", show_lines=True)
+            table.add_column("Severity", no_wrap=True)
+            table.add_column("Type")
+            table.add_column("Value", overflow="fold")
+            table.add_column("Location", overflow="fold", style="subtitle")
 
-            secrets_table(
-                "Possible Secrets",
-                result.secrets,
-            )
+            for item in result.findings[:50]:
 
-        if result.endpoints:
+                table.add_row(
+                    Text(item["severity"], style=_STYLE[item["severity"]]),
+                    item["type"],
+                    Text(mask(item)),
+                    Text(f"{item['source']}:{item['line']}:{item['column']}"),
+                )
 
-            preview(
-                "Extracted Endpoints",
-                "Endpoint",
-                result.endpoints,
-            )
+            if len(result.findings) > 50:
+                table.caption = f"+ {len(result.findings) - 50} more in javascript.json"
 
-        if result.urls:
+            console.print(table)
 
-            preview(
-                "Extracted URLs",
-                "URL",
-                result.urls,
-            )
+        else:
 
-        if result.domains:
+            context.logger.success("No secrets or sensitive data matched.")
 
-            preview(
-                "Extracted Domains",
-                "Domain",
-                result.domains,
-            )
-
-        workspace_path = (
-            f".hunterx/{context.target}/javascript.json"
-        )
+        _list("Source maps", result.source_maps, 10)
+        _list("Endpoints", result.endpoints, 30)
+        _list("Domains", result.domains, 20)
 
         context.logger.info(
-            f"Full results saved to {workspace_path}"
-        )
-
-        context.logger.info(
-            f"View everything: cat {workspace_path}"
-        )
-
-        self.save_workspace(
-            context,
-            result,
+            f"Full values (unmasked): .hunterx/{context.target}/javascript.json"
         )

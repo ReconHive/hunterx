@@ -22,7 +22,7 @@ def section(
                 align="left",
                 characters="━",
             ),
-            (1, 2, 1, 2),
+            (1, 2, 0, 2),
         )
     )
 
@@ -42,6 +42,8 @@ def scan_configuration(
         ("Target", f"[target]{escape(context.target)}[/target]"),
         ("Modules", ", ".join(p.name for p in context.selected_plugins)),
         ("Method", context.method),
+        ("Scope", escape(", ".join(context.config.scope.include)) or "target"),
+        ("Excluded", escape(", ".join(context.config.scope.exclude)) or "none"),
         ("Threads", str(context.config.scanner.workers)),
         ("Rate limit", f"{http.rate_limit:g} req/s" if http.rate_limit else "off"),
         ("Proxy", escape(http.proxy) if http.proxy else "off"),

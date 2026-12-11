@@ -10,6 +10,13 @@ import time
 import httpx
 
 from hunterx.core.config import Config
+from hunterx.core.scope import Scope
+
+
+class OutOfScope(httpx.HTTPError):
+    """
+    Raised before a request (or redirect hop) leaves the scope.
+    """
 
 
 class RateLimiter:
@@ -47,10 +54,25 @@ class HTTPPool:
 
         self.config = config
 
-        hooks = {}
+        checks = []
+
+        if config.scope.include or config.scope.exclude:
+
+            scope = Scope(
+                config.scope.include,
+                config.scope.exclude,
+                config.scope.target,
+            )
+
+            def check(request: httpx.Request) -> None:
+
+                if scope.blocks(request.url.host):
+                    raise OutOfScope(f"Out of scope: {request.url.host}")
+
+            checks.append(check)
 
         if config.http.rate_limit:
-            hooks["request"] = [RateLimiter(config.http.rate_limit).wait]
+            checks.append(RateLimiter(config.http.rate_limit).wait)
 
         self.client = httpx.Client(
             timeout=config.http.timeout,
@@ -58,7 +80,7 @@ class HTTPPool:
             http2=True,
             proxy=config.http.proxy,
             verify=config.http.verify,
-            event_hooks=hooks,
+            event_hooks={"request": checks},
         )
 
         self.client.headers.update(

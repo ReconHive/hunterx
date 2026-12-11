@@ -4,12 +4,14 @@ HunterX Scan Engine
 
 from __future__ import annotations
 
+from rich.markup import escape
+
+from hunterx.cli.panels import scan_summary
 from hunterx.cli.progress import progress
 
 from hunterx.core.config import Config
 from hunterx.core.container import ServiceContainer
 from hunterx.core.context import ScanContext
-from hunterx.cli.panels import scan_summary
 from hunterx.core.events.events import (
     PluginFinished,
     PluginStarted,
@@ -19,7 +21,22 @@ from hunterx.core.events.events import (
 from hunterx.core.hooks.logger import LoggerHook
 from hunterx.core.logger import logger
 from hunterx.core.result import ScanResult
+from hunterx.core.scope import Scope
 from hunterx.plugins.loader import PluginLoader
+
+# plugin -> plugin whose data it needs
+DEPENDENCIES = {
+    "params": "crawler",
+    "javascript": "crawler",
+    "patch-diff-analyzer": "crawler",
+    "takeover": "subdomain",
+}
+
+# plugin name -> attribute on ScanResult (when they differ)
+RESULT_ATTRIBUTES = {
+    "subdomain": "subdomains",
+    "patch-diff-analyzer": "patchdiff",
+}
 
 
 class ScanEngine:
@@ -35,68 +52,43 @@ class ScanEngine:
 
         self.config = config
         self.result = result
+        self.plugins = PluginLoader().load()
 
-        loader = PluginLoader()
-
-        self.plugins = loader.load()
-
-    def _load_crawler_from_workspace_or_queue(
+    def _restore(
         self,
         context: ScanContext,
-        selected: list,
-    ) -> None:
+        name: str,
+    ) -> bool:
+        """
+        Load a module's saved results. False if there is nothing usable.
+        """
 
-        if context.workspace.exists(
-            context.target,
-            "crawler",
-        ):
+        if not context.workspace.exists(context.target, name):
+            return False
 
-            logger.info(
-                "Loading crawler data from workspace..."
-            )
+        try:
+            data = context.workspace.load(context.target, name)
+        except ValueError:
+            return False
 
-            data = context.workspace.load(
-                context.target,
-                "crawler",
-            )
+        section = getattr(
+            context.result,
+            RESULT_ATTRIBUTES.get(name, name),
+            None,
+        )
 
-            if data:
+        if section is None or not isinstance(data, dict):
+            return False
 
-                context.result.crawler.urls = data.get(
-                    "urls",
-                    [],
-                )
+        loaded = False
 
-                context.result.crawler.robots = data.get(
-                    "robots",
-                    [],
-                )
+        for key, value in data.items():
 
-                context.result.crawler.sitemap = data.get(
-                    "sitemap",
-                    [],
-                )
+            if hasattr(section, key):
+                setattr(section, key, value)
+                loaded = True
 
-        else:
-
-            crawler = self.plugins.get(
-                "crawler",
-            )
-
-            if crawler is not None:
-
-                logger.info(
-                    "Crawler workspace not found."
-                )
-
-                logger.info(
-                    "Running crawler automatically..."
-                )
-
-                selected.insert(
-                    0,
-                    crawler,
-                )
+        return loaded
 
     def _resolve_dependencies(
         self,
@@ -104,109 +96,55 @@ class ScanEngine:
         selected: list,
     ) -> list:
 
-        names = {
-            plugin.name
-            for plugin in selected
-        }
+        names = {plugin.name for plugin in selected}
+        selected = list(selected)
 
-        #
-        # params -> crawler
-        #
+        for name, needed in DEPENDENCIES.items():
 
-        if (
-            "params" in names
-            and "crawler" not in names
-        ):
+            if name not in names or needed in names:
+                continue
 
-            self._load_crawler_from_workspace_or_queue(
-                context,
-                selected,
-            )
+            # Handle each dependency once
+            names.add(needed)
 
-        #
-        # javascript -> crawler
-        #
+            if self._restore(context, needed):
 
-        if (
-            "javascript" in names
-            and "crawler" not in names
-        ):
+                logger.info(f"Loaded saved {needed} data.")
+                continue
 
-            self._load_crawler_from_workspace_or_queue(
-                context,
-                selected,
-            )
+            plugin = self.plugins.get(needed)
 
-        #
-        # patch-diff-analyzer -> crawler
-        #
-        # Crawler-discovered links (footer "Edit on GitHub" links,
-        # open-source badges, etc.) are the primary signal for
-        # auto-discovering which GitHub repo a domain belongs to.
-        #
+            if plugin is not None:
 
-        if (
-            "patch-diff-analyzer" in names
-            and "crawler" not in names
-        ):
-
-            self._load_crawler_from_workspace_or_queue(
-                context,
-                selected,
-            )
-
-        #
-        # takeover -> subdomain
-        #
-
-        if (
-            "takeover" in names
-            and "subdomain" not in names
-        ):
-
-            if context.workspace.exists(
-                context.target,
-                "subdomain",
-            ):
-
-                logger.info(
-                    "Loading subdomain data from workspace..."
-                )
-
-                data = context.workspace.load(
-                    context.target,
-                    "subdomain",
-                )
-
-                if data:
-
-                    context.result.subdomains.hosts = data.get(
-                        "hosts",
-                        [],
-                    )
-
-            else:
-
-                subdomain = self.plugins.get(
-                    "subdomain",
-                )
-
-                if subdomain is not None:
-
-                    logger.info(
-                        "Subdomain workspace not found."
-                    )
-
-                    logger.info(
-                        "Running subdomain scan automatically..."
-                    )
-
-                    selected.insert(
-                        0,
-                        subdomain,
-                    )
+                logger.info(f"No saved {needed} data, running it first.")
+                selected.insert(0, plugin)
 
         return selected
+
+    def _apply_scope(
+        self,
+        context: ScanContext,
+        scope: Scope,
+    ) -> None:
+        """
+        Remove out-of-scope assets before the next module uses them.
+        """
+
+        if not (scope.include or scope.exclude):
+            return
+
+        hosts = context.result.subdomains.hosts
+        kept = [host for host in hosts if scope.allows(host)]
+
+        if len(kept) != len(hosts):
+            logger.info(f"Scope: removed {len(hosts) - len(kept)} host(s).")
+            context.result.subdomains.hosts = kept
+
+        # Third-party links are left alone; only the target's family
+        context.result.crawler.urls = [
+            url for url in context.result.crawler.urls
+            if not url.startswith("http") or scope.allows(url)
+        ]
 
     def run(
         self,
@@ -216,9 +154,25 @@ class ScanEngine:
         method: str = "GET",
     ) -> None:
 
+        self.config.scope.target = target
+
         container = ServiceContainer(
             self.config,
         )
+
+        try:
+            self._run(container, target, plugins, custom_headers, method)
+        finally:
+            container.close()
+
+    def _run(
+        self,
+        container: ServiceContainer,
+        target: str,
+        plugins: list[str] | None,
+        custom_headers: dict[str, str] | None,
+        method: str,
+    ) -> None:
 
         container.hooks.register(
             LoggerHook(),
@@ -230,12 +184,7 @@ class ScanEngine:
 
         if plugins and not selected:
 
-            logger.warning(
-                "No matching plugins were found."
-            )
-
-            container.close()
-
+            logger.warning("No matching plugins were found.")
             return
 
         context = ScanContext(
@@ -255,6 +204,16 @@ class ScanEngine:
             method=method.upper(),
         )
 
+        selected = list(selected)
+
+        if self.config.scanner.resume:
+
+            done = [p for p in selected if self._restore(context, p.name)]
+
+            for plugin in done:
+                logger.info(f"Resume: {plugin.name} already done, skipped.")
+                selected.remove(plugin)
+
         selected = self._resolve_dependencies(
             context,
             selected,
@@ -262,22 +221,29 @@ class ScanEngine:
 
         context.selected_plugins = selected
 
-        container.hooks.before_scan(
-            context,
+        scope = Scope(
+            self.config.scope.include,
+            self.config.scope.exclude,
+            target,
         )
 
+        self._apply_scope(context, scope)
+
+        if not selected:
+
+            logger.success("Nothing left to run.")
+            return
+
+        container.hooks.before_scan(context)
+
         context.events.publish(
-            ScanStarted(
-                target=target,
-            )
+            ScanStarted(target=target)
         )
 
         task = progress.add_task(
             "Running plugins...",
             total=len(selected),
         )
-
-        progress.start()
 
         for plugin in selected:
 
@@ -286,54 +252,36 @@ class ScanEngine:
                 description=f"[bold cyan]{plugin.name.upper()}",
             )
 
-            progress.stop()
-
-            container.hooks.before_plugin(
-                context,
-                plugin,
-            )
+            container.hooks.before_plugin(context, plugin)
 
             context.events.publish(
-                PluginStarted(
-                    plugin=plugin.name,
-                )
+                PluginStarted(plugin=plugin.name)
             )
 
-            plugin.run(
-                context,
-            )
+            # One failing module must not stop the whole scan
+            try:
+                plugin.run(context)
+            except Exception as exc:
+                logger.error(
+                    escape(f"{plugin.name} failed: {type(exc).__name__}: {exc}")
+                )
 
             context.events.publish(
-                PluginFinished(
-                    plugin=plugin.name,
-                )
+                PluginFinished(plugin=plugin.name)
             )
 
-            container.hooks.after_plugin(
-                context,
-                plugin,
-            )
+            container.hooks.after_plugin(context, plugin)
 
-            progress.start()
+            self._apply_scope(context, scope)
 
             progress.advance(task)
 
-            progress.stop()
-
-        #
-        # Everything below now runs ONCE, after all plugins finish
-        #
+        progress.remove_task(task)
 
         context.events.publish(
-            ScanFinished(
-                target=target,
-            )
+            ScanFinished(target=target)
         )
 
-        container.hooks.after_scan(
-            context,
-        )
+        container.hooks.after_scan(context)
 
         scan_summary(context)
-
-        container.close()
